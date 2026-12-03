@@ -570,6 +570,55 @@ def test_do_update_unmodified_skill_updates_normally(monkeypatch, tmp_path):
     assert "Updated 1 skill(s)" in sink.getvalue()
 
 
+def test_update_uses_a_recorded_bare_clawhub_id_without_catalog_search(monkeypatch, hub_env):
+    from hermes_cli import skills_hub as cli_hub
+    from tools import skills_hub as hub, skills_hub_search
+    from tools.skills_guard import content_hash
+    from tools.skills_hub_install import check_for_skill_updates
+    from tools.skills_hub_models import SkillBundle
+
+    name = "locked-demo"
+    skill = hub.SKILLS_DIR / name
+    skill.mkdir(parents=True)
+    entry = skill / "SKILL.md"
+    entry.write_text("---\nname: locked-demo\ndescription: Demo\n---\nOld text.\n", encoding="utf-8")
+    hub.HubLockFile().record_install(
+        name=name, source="clawhub", identifier=name, trust_level="community",
+        scan_verdict="safe", skill_hash=content_hash(skill), install_path=name, files=["SKILL.md"],
+    )
+
+    class ClawHub:
+        def source_id(self):
+            return "clawhub"
+
+        def inspect(self, identifier):
+            assert identifier == name
+
+        def fetch(self, identifier):
+            assert identifier == name
+            return SkillBundle(
+                name=name, source="clawhub", identifier=name, trust_level="community",
+                files={"SKILL.md": "---\nname: locked-demo\ndescription: Demo\n---\nNew text.\n"},
+            )
+
+    registry = ClawHub()
+    monkeypatch.setattr(skills_hub_search, "create_source_router", lambda **_kw: [registry])
+    monkeypatch.setattr(cli_hub, "_sources", lambda: [registry])
+    assert check_for_skill_updates(name=name)[0]["status"] == "update_available"
+    searches = []
+
+    def empty_search(identifier, sources, console, attempt=None):
+        searches.append(identifier)
+        return ""
+
+    monkeypatch.setattr(cli_hub, "_resolve_short_name", empty_search)
+    console = Console(file=StringIO(), force_terminal=False, color_system=None)
+    assert do_update(name=name, console=console) is None, console.file.getvalue()
+    assert "New text." in entry.read_text(encoding="utf-8")
+    assert hub.HubLockFile().get_installed(name)["source"] == "clawhub"
+    assert searches == []
+
+
 # ---------------------------------------------------------------------------
 # Stale index entry messages (#3259)
 # ---------------------------------------------------------------------------
