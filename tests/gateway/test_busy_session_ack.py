@@ -519,3 +519,170 @@ class TestLongRunningNotificationOwnership:
         assert runner._should_emit_long_running_notification("sess", agent, executor_task=None) is False
 
 
+class TestBusyAckSilentStreak:
+    """Suppress busy acks during recent consecutive NO_REPLY turns (#165526)."""
+
+    @staticmethod
+    def _setup_busy_session(*, busy_input_mode="queue", streak=0, last_silent_ts=0.0):
+        runner, sentinel = _make_runner()
+        runner._busy_input_mode = busy_input_mode
+        adapter = _make_adapter()
+        event = _make_event(text="another photo")
+        sk = build_session_key(event.source)
+        agent = MagicMock()
+        agent._active_children = []
+        agent.get_activity_summary.return_value = {
+            "api_call_count": 2,
+            "max_iterations": 60,
+            "current_tool": None,
+            "last_activity_ts": time.time(),
+            "last_activity_desc": "api",
+            "seconds_since_activity": 0.1,
+        }
+        runner._running_agents[sk] = agent
+        state = runner._session_state(sk)
+        state.turn.started_ts = time.time() - 5
+        state.conversation.silent_streak = streak
+        state.conversation.last_silent_ts = last_silent_ts
+        runner.adapters[event.source.platform] = adapter
+        return runner, sentinel, adapter, event, sk, agent
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("streak", [0, 1])
+    async def test_streak_below_two_sends_busy_ack(self, monkeypatch, streak):
+        """Streak 0 and single silent turn (streak 1) keep busy acks enabled."""
+        monkeypatch.setenv("HERMES_GATEWAY_BUSY_ACK_ENABLED", "true")
+        now = time.time()
+        runner, _sentinel, adapter, event, sk, _agent = self._setup_busy_session(
+            streak=streak,
+            last_silent_ts=now - 10 if streak else 0.0,
+        )
+
+        result = await runner._handle_active_session_busy_message(event, sk)
+
+        assert result is True
+        assert adapter._pending_messages.get(sk) is event
+        adapter._send_with_retry.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("streak,age_seconds", [(2, 10.0), (3, 60.0), (2, 1800.0)])
+    async def test_recent_silent_streak_skips_ack_while_queueing_input(
+        self, monkeypatch, streak, age_seconds,
+    ):
+        """Streak >= 2 within 30 minutes suppresses the busy ack while still queueing input."""
+        monkeypatch.setenv("HERMES_GATEWAY_BUSY_ACK_ENABLED", "true")
+        fixed_now = 1_700_000_000.0
+        monkeypatch.setattr("gateway.run_busy.time.time", lambda: fixed_now)
+        runner, _sentinel, adapter, event, sk, _agent = self._setup_busy_session(
+            busy_input_mode="queue",
+            streak=streak,
+            last_silent_ts=fixed_now - age_seconds,
+        )
+
+        result = await runner._handle_active_session_busy_message(event, sk)
+
+        assert result is True
+        assert adapter._pending_messages.get(sk) is event
+        adapter._send_with_retry.assert_not_awaited()
+        assert runner._session_state(sk).turn.busy_ack_ts == 0.0
+
+    @pytest.mark.asyncio
+    async def test_recent_silent_streak_still_interrupts_in_interrupt_mode(self, monkeypatch):
+        """Interrupt mode still interrupts and queues the follow-up when ack is suppressed."""
+        monkeypatch.setenv("HERMES_GATEWAY_BUSY_ACK_ENABLED", "true")
+        fixed_now = 1_700_000_000.0
+        monkeypatch.setattr("gateway.run_busy.time.time", lambda: fixed_now)
+        runner, _sentinel, adapter, event, sk, agent = self._setup_busy_session(
+            busy_input_mode="interrupt",
+            streak=2,
+            last_silent_ts=fixed_now - 30.0,
+        )
+
+        result = await runner._handle_active_session_busy_message(event, sk)
+
+        assert result is True
+        assert adapter._pending_messages.get(sk) is event
+        agent.interrupt.assert_called_once_with("another photo")
+        adapter._send_with_retry.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_stale_silent_streak_older_than_30m_sends_busy_ack(self, monkeypatch):
+        """Streak >= 2 older than 30 minutes (> 1800s) resumes sending busy acks."""
+        monkeypatch.setenv("HERMES_GATEWAY_BUSY_ACK_ENABLED", "true")
+        fixed_now = 1_700_000_000.0
+        monkeypatch.setattr("gateway.run_busy.time.time", lambda: fixed_now)
+        runner, _sentinel, adapter, event, sk, _agent = self._setup_busy_session(
+            streak=4,
+            last_silent_ts=fixed_now - 1801.0,
+        )
+
+        result = await runner._handle_active_session_busy_message(event, sk)
+
+        assert result is True
+        assert adapter._pending_messages.get(sk) is event
+        adapter._send_with_retry.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_turn_silence_decisions_drive_and_reset_streak(self, monkeypatch):
+        """Consecutive silent turn outcomes suppress acks; any non-silent turn resets the streak."""
+        monkeypatch.setenv("HERMES_GATEWAY_BUSY_ACK_ENABLED", "true")
+        runner, _sentinel, adapter, event, sk, _agent = self._setup_busy_session()
+
+        # Two consecutive silent turns (including unaddressed silence where DB receipt is skipped).
+        await runner._record_room_silence_decision(
+            sk, {"final_response": "NO_REPLY"}, True, reply_expected=False,
+        )
+        assert runner._session_state(sk).conversation.silent_streak == 1
+        assert runner._session_state(sk).conversation.last_silent_ts > 0.0
+
+        await runner._record_room_silence_decision(
+            sk, {"final_response": "NO_REPLY"}, True, reply_expected=False,
+        )
+        assert runner._session_state(sk).conversation.silent_streak == 2
+
+        await runner._handle_active_session_busy_message(event, sk)
+        assert adapter._pending_messages.get(sk) is event
+        adapter._send_with_retry.assert_not_awaited()
+
+        # First spoken/non-silent reply resets the streak so subsequent busy messages ack again.
+        await runner._record_room_silence_decision(
+            sk, {"final_response": "Here you go!"}, False, reply_expected=True,
+        )
+        conv = runner._session_state(sk).conversation
+        assert conv.silent_streak == 0
+        assert conv.last_silent_ts == 0.0
+
+        follow_up = _make_event(text="next question")
+        follow_up.source = event.source
+        await runner._handle_active_session_busy_message(follow_up, sk)
+        adapter._send_with_retry.assert_awaited_once()
+
+        # Conversation boundary clears the streak fields too.
+        conv.silent_streak = 3
+        conv.last_silent_ts = time.time()
+        conv.clear()
+        assert conv.silent_streak == 0
+        assert conv.last_silent_ts == 0.0
+
+    def test_stalled_setup_notice_unaffected_by_silent_streak(self, monkeypatch):
+        """pending_setup_busy_notice still fires past session_stall_timeout during a silent streak."""
+        from gateway.run_turn_setup_guard import pending_setup_busy_notice
+
+        monkeypatch.setenv("HERMES_GATEWAY_BUSY_ACK_ENABLED", "true")
+        monkeypatch.setenv("HERMES_SESSION_STALL_TIMEOUT", "300")
+        runner, sentinel, _adapter, event, sk, _agent = self._setup_busy_session(
+            streak=5,
+            last_silent_ts=time.time() - 5.0,
+        )
+        state = runner._session_state(sk)
+        state.turn.agent = sentinel
+        state.turn.started_ts = time.time() - 600.0
+        state.turn.busy_ack_ts = 0.0
+
+        notice = pending_setup_busy_notice(runner, sk, event.source)
+
+        assert notice is not None
+        assert "10" in notice
+
+
+

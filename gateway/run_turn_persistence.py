@@ -65,6 +65,20 @@ class GatewayTurnPersistenceMixin:
         except Exception:
             return False
 
+    def _update_silent_streak(self, session_key: Optional[str], silent: bool) -> None:
+        """Track consecutive intentional-silence turns per conversation (#165526)."""
+        if not session_key:
+            return
+        if silent:
+            conv = self._session_state(session_key).conversation
+            conv.silent_streak += 1
+            conv.last_silent_ts = time.time()
+            return
+        state = self._peek_session_state(session_key)
+        if state is not None:
+            state.conversation.silent_streak = 0
+            state.conversation.last_silent_ts = 0.0
+
     async def _record_room_silence_decision(
         self, session_key, agent_result, silent, *, display_kind=None, reply_expected=None,
     ):
@@ -73,6 +87,7 @@ class GatewayTurnPersistenceMixin:
         A raw persisted marker is not proof that a partial/interrupted turn completed. A crash
         before this receipt is durable keeps the human safeguard; transcript bytes stay intact.
         """
+        self._update_silent_streak(session_key, bool(silent))
         from gateway.response_filters import is_intentional_silence_response, silence_allowed
         kind = agent_result.get("queued_terminal_display_kind", display_kind)
         expected = agent_result.get("queued_terminal_reply_expected", reply_expected)

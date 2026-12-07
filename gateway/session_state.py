@@ -77,6 +77,10 @@ class ConversationState:
     # (channel_prompt, parent_chat_id) of the last non-internal turn; internal events reuse it
     channel_pin: Optional[tuple[Optional[str], Optional[str]]] = None
     vc_last: Optional[str] = None  # last voice-channel context delivered
+    # Consecutive turns ending in intentional silence (NO_REPLY) and wall-clock ts of the last one;
+    # suppresses busy acks while the agent stays deliberately quiet (#165526).
+    silent_streak: int = 0
+    last_silent_ts: float = 0.0  # 0.0 = none in this conversation
 
     def clear(self) -> None:
         """Reset every field to its default, so new fields are cleared automatically."""

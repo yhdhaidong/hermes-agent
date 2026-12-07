@@ -54,6 +54,10 @@ logger = logging.getLogger("gateway.run")
 # accepts a command and before it acts, so a refused one fires nothing. Unset on messaging.
 BUSY_ACCEPTED: contextvars.ContextVar = contextvars.ContextVar("busy_accepted", default=None)
 
+# Consecutive intentional-silence turns and recency window for suppressing busy acks (#165526).
+_SILENT_STREAK_ACK_MIN = 2
+_SILENT_STREAK_ACK_WINDOW_SECONDS = 1800.0  # 30 minutes
+
 
 async def _busy_accepted() -> None:
     hook = BUSY_ACCEPTED.get()
@@ -1029,6 +1033,20 @@ class GatewayBusySessionMixin:
         await self._busy_interrupt_and_ack(event, session_key, adapter, _busy_state, running_agent, _steer)
         return True
 
+    def _busy_ack_suppressed_for_silent_streak(
+        self, session_key: str, state: Any, now: float,
+    ) -> bool:
+        """True when recent consecutive intentional silences should suppress the busy ack."""
+        resolved = state if state is not None else self._peek_session_state(session_key)
+        if resolved is None:
+            return False
+        conv = resolved.conversation
+        return (
+            conv.silent_streak >= _SILENT_STREAK_ACK_MIN
+            and conv.last_silent_ts > 0.0
+            and (now - conv.last_silent_ts) <= _SILENT_STREAK_ACK_WINDOW_SECONDS
+        )
+
     async def _busy_interrupt_and_ack(self, event, session_key, adapter, _busy_state, running_agent, _steer) -> None:
         """Interrupt-mode abort (voice transcribed) and the busy ack, after the steer/redirect resolution.
         Shared by the in-process busy handler and the session authority's busy preempt."""
@@ -1049,8 +1067,12 @@ class GatewayBusySessionMixin:
             logger.debug("Busy ack suppressed for session %s", session_key)
             return  # input still processed, just no ack sent
 
-        # Debounce (30s) before the config-heavy display lookup.
         now = time.time()
+        if self._busy_ack_suppressed_for_silent_streak(session_key, _busy_state, now):
+            logger.debug("Busy ack suppressed during silent streak for session %s", session_key)
+            return  # input still processed, just no ack sent
+
+        # Debounce (30s) before the config-heavy display lookup.
         if now - (_busy_state.turn.busy_ack_ts if _busy_state else 0) < 30:
             return  # interrupt sent (if not queue), ack already delivered recently
 
